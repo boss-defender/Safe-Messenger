@@ -17,13 +17,25 @@ Backends are local/offline (no cloud APIs) and tried in this order:
   1. SAFE_MESSENGER_DICTATION_CMD (or DICTATION_CMD): custom command template.
      Use {audio} (or {path}) for the audio file; otherwise the path is appended.
      Example: SAFE_MESSENGER_DICTATION_CMD="my-stt --model small {audio}"
-  2. faster-whisper Python package (CTranslate2 Whisper): pip install faster-whisper
-  3. openai-whisper Python package: pip install openai-whisper
-  4. whisper.cpp CLI (whisper-cli) with WHISPER_MODEL_PATH=/path/ggml-base.bin
-  5. openai-whisper CLI ("whisper") on PATH
-  6. Vosk offline recognizer: pip install vosk + VOSK_MODEL_PATH=/path/to/model
+  2. TinyASR (TelegramMessenger/TinyASR INT4 Zipformer, Rust/C library via
+     ctypes): build with `cargo build --release --features c-api` in a
+     `tinyasr/` checkout next to this file and put a `.tzf.gz` model pack in
+     `tinyasr/models/` (see setup_instructions). ~30-38 MiB per language pack,
+     multithreaded, streaming/bounded-memory decode.
+  3. faster-whisper Python package (CTranslate2 Whisper): pip install faster-whisper
+  4. openai-whisper Python package: pip install openai-whisper
+  5. whisper.cpp CLI (whisper-cli) with WHISPER_MODEL_PATH=/path/ggml-base.bin
+  6. openai-whisper CLI ("whisper") on PATH
+  7. Vosk offline recognizer: pip install vosk + VOSK_MODEL_PATH=/path/to/model
 
 Environment:
+  TINYASR_MODEL_PATH   .tzf/.tzf.gz model file (or dir containing one)
+  TINYASR_LIB_PATH     libtinyasr shared library (.so/.dll/.dylib)
+  TINYASR_DIR          tinyasr checkout root (default: ./tinyasr next to this file)
+  TINYASR_LANGUAGE     language code, e.g. en, bn, ru (default: en if the model
+                       has it, else bn, else the model's first language)
+  TINYASR_BEAM         beam width (default: 4; 1 = greedy/fastest)
+  TINYASR_THREADS      inference threads (default: min(4, CPUs))
   WHISPER_MODEL        tiny|base|small|medium|large (default: base)
   WHISPER_DEVICE       auto|cpu|cuda (faster-whisper; default: auto)
   WHISPER_COMPUTE_TYPE int8|int8_float16|float16|float32 (default: int8)
@@ -34,18 +46,23 @@ Environment:
   DICTATION_TIMEOUT    seconds (default: 900)
 """
 
+import ctypes
+import ctypes.util
+import gzip
 import importlib.util
 import json
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 _WHISPER_CLI_NAMES = ("whisper-cli", "whisper-cpp")
 _WHISPER_CPP_DEFAULT_MODEL_FILES = (
@@ -121,10 +138,11 @@ def _vosk_model():
     return ""
 
 
-def _detect():
-    """Return (backend, available, reason, detail)."""
+def _detect(skip=()):
+    """Return (backend, available, reason, detail). `skip` names backends to bypass."""
+    skip = set(skip or ())
     cmd = _custom_cmd()
-    if cmd:
+    if cmd and "command" not in skip:
         try:
             toks = shlex.split(cmd)
         except Exception as e:
@@ -132,6 +150,15 @@ def _detect():
         if not toks:
             return "command", False, "SAFE_MESSENGER_DICTATION_CMD is empty", {}
         return "command", True, "", {"command": cmd}
+
+    if "tinyasr" not in skip:
+        try:
+            ok, _reason, detail = _tinyasr_ready()
+        except Exception as e:
+            ok, detail = False, {}
+            _reason = "tinyasr detection failed: %s" % e
+        if ok:
+            return "tinyasr", True, "", detail
 
     if _module_installed("faster_whisper"):
         return "faster-whisper", True, "", {"model": os.environ.get("WHISPER_MODEL", "base")}
@@ -157,6 +184,13 @@ def _detect():
         return "vosk", True, "", {"model": vosk_model}
 
     bits = []
+    if "tinyasr" not in skip:
+        try:
+            _ok_t, _reason_t, _detail_t = _tinyasr_ready()
+            if _reason_t:
+                bits.append(_reason_t)
+        except Exception:
+            pass
     if cpp and not cpp_model:
         bits.append("whisper.cpp found but WHISPER_MODEL_PATH is not set")
     if _module_installed("vosk") and not vosk_model:
@@ -253,6 +287,404 @@ def _transcribe_command(cmd, path, timeout):
     if not text:
         return {"text": "", "backend": "command", "error": "command produced no text"}
     return {"text": text, "backend": "command"}
+
+
+# ---------------------------------------------------------------------------
+# TinyASR backend (TelegramMessenger/TinyASR, Rust/C API via ctypes)
+# ---------------------------------------------------------------------------
+_TINYASR_LOCK = threading.Lock()
+_TINYASR_LIB = None
+_TINYASR_LIB_ERR = ""
+_TINYASR_MODELS = {}  # plain model path -> (models_ptr, [languages]); process-lifetime, loaded once
+_TINYASR_CHUNK_SAMPLES = 16000 * 5  # push 5 s of 16 kHz audio at a time: O(1) audio RAM
+
+
+def _tinyasr_root():
+    raw = (os.environ.get("TINYASR_DIR") or "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "tinyasr")
+
+
+def _tinyasr_lib_candidates():
+    out = []
+    raw = (os.environ.get("TINYASR_LIB_PATH") or "").strip()
+    if raw:
+        out.append(os.path.abspath(os.path.expanduser(raw)))
+    root = _tinyasr_root()
+    names = ("libtinyasr.so", "libtinyasr.dylib", "tinyasr.dll", "libtinyasr.dll")
+    for sub in (os.path.join(root, "target", "release"), root,
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),)):
+        for nm in names:
+            out.append(os.path.join(sub, nm))
+    found = ctypes.util.find_library("tinyasr") if hasattr(ctypes, "util") else None
+    if found:
+        out.append(found)
+    return out
+
+
+def _tinyasr_lib():
+    """Load libtinyasr once (cached). Raises RuntimeError with a clear reason."""
+    global _TINYASR_LIB, _TINYASR_LIB_ERR
+    if _TINYASR_LIB is not None:
+        return _TINYASR_LIB
+    with _TINYASR_LOCK:
+        if _TINYASR_LIB is not None:
+            return _TINYASR_LIB
+        tried = []
+        for cand in _tinyasr_lib_candidates():
+            if cand and os.path.isfile(cand):
+                tried.append(cand)
+                try:
+                    lib = ctypes.CDLL(cand)
+                except Exception as e:
+                    _TINYASR_LIB_ERR = "cannot load %s: %s" % (cand, e)
+                    continue
+                lib.tinyasr_version.restype = ctypes.c_uint32
+                lib.tinyasr_version.argtypes = []
+                if lib.tinyasr_version() < 8:
+                    _TINYASR_LIB_ERR = "%s: tinyasr API too old" % cand
+                    continue
+                lib.tinyasr_load_file.restype = ctypes.c_void_p
+                lib.tinyasr_load_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p,
+                                                   ctypes.c_char_p, ctypes.c_size_t]
+                lib.tinyasr_set_para_file.restype = ctypes.c_int
+                lib.tinyasr_set_para_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                                      ctypes.c_char_p, ctypes.c_size_t]
+                lib.tinyasr_set_threads.restype = None
+                lib.tinyasr_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                lib.tinyasr_lang_count.restype = ctypes.c_uint32
+                lib.tinyasr_lang_count.argtypes = [ctypes.c_void_p]
+                lib.tinyasr_lang.restype = ctypes.c_char_p
+                lib.tinyasr_lang.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+                lib.tinyasr_file_new.restype = ctypes.c_void_p
+                lib.tinyasr_file_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+                                                 ctypes.c_char_p, ctypes.c_size_t]
+                lib.tinyasr_file_push.restype = None
+                lib.tinyasr_file_push.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float),
+                                                  ctypes.c_size_t]
+                lib.tinyasr_file_finish.restype = None
+                lib.tinyasr_file_finish.argtypes = [ctypes.c_void_p]
+                lib.tinyasr_file_next.restype = ctypes.c_char_p
+                lib.tinyasr_file_next.argtypes = [ctypes.c_void_p]
+                lib.tinyasr_file_free.restype = None
+                lib.tinyasr_file_free.argtypes = [ctypes.c_void_p]
+                lib.tinyasr_free.restype = None
+                lib.tinyasr_free.argtypes = [ctypes.c_void_p]
+                _TINYASR_LIB = lib
+                _TINYASR_LIB_ERR = ""
+                return lib
+        if not _TINYASR_LIB_ERR:
+            _TINYASR_LIB_ERR = ("libtinyasr not found (looked in tinyasr/target/release/); "
+                                "build it with cargo --features c-api, see setup_instructions()")
+        raise RuntimeError(_TINYASR_LIB_ERR)
+
+
+def _tinyasr_model_candidates(lang=""):
+    """Ordered .tzf/.tzf.gz paths to try for `lang` (env path wins)."""
+    out = []
+    raw = (os.environ.get("TINYASR_MODEL_PATH") or "").strip()
+    search_dirs = []
+    if raw:
+        p = os.path.abspath(os.path.expanduser(raw))
+        if os.path.isfile(p):
+            out.append(p)
+        elif os.path.isdir(p):
+            search_dirs.append(p)
+    search_dirs += [os.path.join(_tinyasr_root(), "models"), _tinyasr_root(),
+                    os.path.dirname(os.path.abspath(__file__))]
+    lang = (lang or "").lower()
+    seen = set(out)
+    for d in search_dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except Exception:
+            continue
+        packs = [nm for nm in names if nm.endswith(".tzf") or nm.endswith(".tzf.gz")]
+
+        def _rank(nm, _lang=lang):
+            low = nm.lower()
+            if _lang == "en" and low.startswith("en"):
+                return 0
+            if _lang and ("-" + _lang + "-" in low or low.endswith("-" + _lang + ".tzf.gz")
+                          or low.startswith(_lang + "-") or low.startswith(_lang + ".")):
+                return 1
+            if low.startswith("en"):
+                return 2
+            return 3
+
+        for nm in sorted(packs, key=lambda n: (_rank(n), n)):
+            p = os.path.join(d, nm)
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
+def _tinyasr_sidecar(model_path, stem):
+    """Find e.g. silero_vad.onnx[.gz] / tinypar.tpar[.gz] next to the model."""
+    dirs = [os.path.dirname(os.path.abspath(model_path)),
+            os.path.join(_tinyasr_root(), "models")]
+    for d in dirs:
+        for cand in (os.path.join(d, stem), os.path.join(d, stem + ".gz")):
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
+def _ensure_plain(path):
+    """Gunzip `path` to a sibling cache file if needed (streaming, O(1) RAM)."""
+    if not path.endswith(".gz"):
+        return path
+    plain = path[:-3]
+    if os.path.isfile(plain) and os.path.getmtime(plain) >= os.path.getmtime(path):
+        return plain
+    tmp = plain + ".tmp"
+    with gzip.open(path, "rb") as fin, open(tmp, "wb") as fout:
+        shutil.copyfileobj(fin, fout, 1024 * 1024)
+    os.replace(tmp, plain)
+    return plain
+
+
+def _tinyasr_ready():
+    """Cheap readiness check for _detect(): library file + model + VAD present."""
+    lang = (os.environ.get("TINYASR_LANGUAGE") or os.environ.get("WHISPER_LANGUAGE") or "").strip()
+    models = _tinyasr_model_candidates(lang)
+    if not models:
+        return False, "tinyasr: no .tzf model pack found (see setup_instructions)", {}
+    lib_path = ""
+    for cand in _tinyasr_lib_candidates():
+        if cand and os.path.isfile(cand):
+            lib_path = cand
+            break
+    if not lib_path:
+        return False, "tinyasr: libtinyasr shared library not built (see setup_instructions)", {}
+    vad = _tinyasr_sidecar(models[0], "silero_vad.onnx")
+    if not vad:
+        return False, "tinyasr: silero_vad.onnx[.gz] missing next to the model", {"model": models[0], "lib": lib_path}
+    err = ""
+    try:
+        _tinyasr_lib()
+    except Exception as e:
+        err = str(e)
+    if err:
+        return False, "tinyasr: %s" % err, {"model": models[0], "lib": lib_path}
+    return True, "", {"model": models[0], "lib": lib_path, "vad": vad,
+                      "para": _tinyasr_sidecar(models[0], "tinypar.tpar")}
+
+
+def _tinyasr_load_model(lib, model_path):
+    """Load (once, cached for the process lifetime) a model; returns (ptr, langs)."""
+    plain = _ensure_plain(model_path)
+    vad = _tinyasr_sidecar(model_path, "silero_vad.onnx")
+    if not vad:
+        raise RuntimeError("tinyasr load failed: silero_vad.onnx[.gz] not found next to model")
+    vad_plain = _ensure_plain(vad)
+    errbuf = ctypes.create_string_buffer(512)
+    asr_b = os.fsencode(plain)
+    vad_b = os.fsencode(vad_plain)
+    ptr = lib.tinyasr_load_file(asr_b, vad_b, errbuf, 512)
+    if not ptr:
+        raise RuntimeError("tinyasr load failed: %s" % errbuf.value.decode("utf-8", "replace"))
+    try:
+        threads = int(os.environ.get("TINYASR_THREADS") or 0)
+    except Exception:
+        threads = 0
+    if threads <= 0:
+        threads = max(1, min(4, os.cpu_count() or 1))
+    lib.tinyasr_set_threads(ptr, threads)
+    para = _tinyasr_sidecar(model_path, "tinypar.tpar")
+    if para:
+        perr = ctypes.create_string_buffer(512)
+        lib.tinyasr_set_para_file(ptr, os.fsencode(_ensure_plain(para)), perr, 512)
+    langs = []
+    for i in range(lib.tinyasr_lang_count(ptr)):
+        code = lib.tinyasr_lang(ptr, i)
+        if code:
+            langs.append(code.decode("utf-8", "replace"))
+    return ptr, langs
+
+
+def _tinyasr_pick_lang(langs, requested):
+    if not langs:
+        return ""
+    if requested:
+        for code in langs:
+            if code.lower() == requested.lower():
+                return code
+        for code in langs:  # plain code matches a variant ("uz" -> "uz-Latn")
+            if code.lower().split("-")[0] == requested.lower():
+                return code
+        return ""
+    for pref in ("en", "bn"):
+        for code in langs:
+            if code.lower() == pref:
+                return code
+    return langs[0]
+
+
+def _tinyasr_push_pcm(lib, fptr, raw_f32, pieces, deadline):
+    """Push f32le bytes in bounded chunks, draining finished pieces."""
+    usable = len(raw_f32) - (len(raw_f32) % 4)
+    n = usable // 4
+    view = memoryview(raw_f32)[:usable]
+    off = 0
+    while off < n:
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("tinyasr: transcription timed out")
+        take = min(_TINYASR_CHUNK_SAMPLES, n - off)
+        arr = (ctypes.c_float * take).from_buffer_copy(view[off * 4:(off + take) * 4])
+        lib.tinyasr_file_push(fptr, arr, take)
+        off += take
+        while True:
+            piece = lib.tinyasr_file_next(fptr)
+            if not piece:
+                break
+            pieces.append(piece.decode("utf-8", "replace"))
+
+
+def _transcribe_tinyasr(path, timeout):
+    started = time.monotonic()
+    deadline = started + timeout if timeout else None
+    try:
+        lib = _tinyasr_lib()
+    except Exception as e:
+        return {"text": "", "backend": "tinyasr", "error": "tinyasr load failed: %s" % e}
+    requested = (os.environ.get("TINYASR_LANGUAGE") or os.environ.get("WHISPER_LANGUAGE") or "").strip()
+    try:
+        beam = int(os.environ.get("TINYASR_BEAM") or 4)
+    except Exception:
+        beam = 4
+    beam = max(0, min(beam, 32))
+    chosen = None  # (models_ptr, lang)
+    last_err = ""
+    for cand in _tinyasr_model_candidates(requested):
+        with _TINYASR_LOCK:
+            entry = _TINYASR_MODELS.get(cand)
+            if entry is None:
+                try:
+                    entry = _tinyasr_load_model(lib, cand)
+                except Exception as e:
+                    last_err = str(e)
+                    continue
+                _TINYASR_MODELS[cand] = entry
+        lang = _tinyasr_pick_lang(entry[1], requested)
+        if lang:
+            chosen = (entry[0], lang)
+            break
+        last_err = "tinyasr load failed: language %r not in model %s (%s)" % (
+            requested, os.path.basename(cand), ",".join(entry[1]))
+    if chosen is None:
+        return {"text": "", "backend": "tinyasr",
+                "error": last_err or "tinyasr load failed: no usable model pack"}
+    models_ptr, lang = chosen
+    errbuf = ctypes.create_string_buffer(512)
+    fptr = lib.tinyasr_file_new(models_ptr, lang.encode("utf-8"), beam, errbuf, 512)
+    if not fptr:
+        return {"text": "", "backend": "tinyasr",
+                "error": "tinyasr load failed: %s" % errbuf.value.decode("utf-8", "replace")}
+    pieces = []
+    proc = None
+    try:
+        fed = False
+        # Fast path: 16 kHz mono s16 WAV needs no subprocess at all.
+        try:
+            with wave.open(path, "rb") as wf:
+                if (wf.getframerate() == 16000 and wf.getnchannels() == 1
+                        and wf.getsampwidth() == 2):
+                    while True:
+                        data = wf.readframes(16000 * 5)
+                        if not data:
+                            break
+                        _tinyasr_push_pcm(lib, fptr, _s16le_to_f32le(data), pieces, deadline)
+                        fed = True
+        except (wave.Error, EOFError):
+            pass
+        if not fed:
+            ffmpeg = _which("ffmpeg")
+            if not ffmpeg:
+                return {"text": "", "backend": "tinyasr",
+                        "error": "tinyasr: audio is not 16 kHz mono WAV and ffmpeg was not found to convert it"}
+            proc = subprocess.Popen([ffmpeg, "-v", "error", "-i", path, "-ac", "1",
+                                     "-ar", "16000", "-f", "f32le", "-"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            buf = bytearray()
+            while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return {"text": "", "backend": "tinyasr", "error": "tinyasr: transcription timed out"}
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) >= _TINYASR_CHUNK_SAMPLES * 4:
+                    whole = len(buf) - (len(buf) % 4)
+                    _tinyasr_push_pcm(lib, fptr, bytes(buf[:whole]), pieces, deadline)
+                    del buf[:whole]
+                    fed = True
+            if buf:
+                _tinyasr_push_pcm(lib, fptr, bytes(buf), pieces, deadline)
+                fed = True
+            rc = proc.wait()
+            if rc != 0 and not pieces:
+                err_s = ""
+                try:
+                    err_s = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+                except Exception:
+                    pass
+                return {"text": "", "backend": "tinyasr",
+                        "error": "tinyasr: ffmpeg decode failed: %s" % _clean_text(err_s)[-300:]}
+        lib.tinyasr_file_finish(fptr)
+        while True:
+            piece = lib.tinyasr_file_next(fptr)
+            if not piece:
+                break
+            pieces.append(piece.decode("utf-8", "replace"))
+    except TimeoutError as e:
+        return {"text": "", "backend": "tinyasr", "error": str(e)}
+    except Exception as e:
+        return {"text": "", "backend": "tinyasr", "error": "tinyasr: %s: %s" % (e.__class__.__name__, e)}
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+        try:
+            lib.tinyasr_file_free(fptr)
+        except Exception:
+            pass
+    texts = []
+    for piece in pieces:
+        try:
+            arr = json.loads(piece)
+        except Exception:
+            arr = None
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, dict) and item.get("text"):
+                    texts.append(str(item["text"]))
+        elif arr is None and piece.strip():
+            texts.append(piece.strip())
+    text = _clean_text(" ".join(texts))
+    res = {"text": text, "backend": "tinyasr", "language": lang}
+    if not text:
+        res["error"] = "tinyasr returned no text (silent or unsupported audio?)"
+    return res
+
+
+def _s16le_to_f32le(data):
+    """Convert s16le PCM bytes to f32le bytes with a vectorized-ish stride trick."""
+    n = len(data) // 2
+    if n == 0:
+        return b""
+    ints = struct.unpack("<%dh" % n, data[:n * 2])
+    return struct.pack("<%df" % n, *[v / 32768.0 for v in ints])
 
 
 def _transcribe_faster_whisper(path, timeout):
@@ -440,23 +872,42 @@ def transcribe(path):
         return {"text": "", "backend": "none", "error": "dictation detection failed: %s" % e}
     if not ok:
         return {"text": "", "backend": name or "none", "error": reason}
+    def _run(nm):
+        if nm == "command":
+            return _transcribe_command(_custom_cmd(), ap, timeout)
+        if nm == "tinyasr":
+            return _transcribe_tinyasr(ap, timeout)
+        if nm == "faster-whisper":
+            return _transcribe_faster_whisper(ap, timeout)
+        if nm == "openai-whisper":
+            return _transcribe_openai_whisper(ap, timeout)
+        if nm == "whisper-cli":
+            return _transcribe_whisper_cli(ap, timeout)
+        if nm == "whisper.cpp":
+            return _transcribe_whisper_cpp(ap, timeout)
+        if nm == "vosk":
+            return _transcribe_vosk(ap, timeout)
+        return {"text": "", "backend": nm or "none", "error": "unknown dictation backend"}
+
     try:
-        if name == "command":
-            res = _transcribe_command(_custom_cmd(), ap, timeout)
-        elif name == "faster-whisper":
-            res = _transcribe_faster_whisper(ap, timeout)
-        elif name == "openai-whisper":
-            res = _transcribe_openai_whisper(ap, timeout)
-        elif name == "whisper-cli":
-            res = _transcribe_whisper_cli(ap, timeout)
-        elif name == "whisper.cpp":
-            res = _transcribe_whisper_cpp(ap, timeout)
-        elif name == "vosk":
-            res = _transcribe_vosk(ap, timeout)
-        else:
-            res = {"text": "", "backend": name or "none", "error": "unknown dictation backend"}
+        res = _run(name)
     except Exception as e:
         res = {"text": "", "backend": name, "error": "%s: %s" % (e.__class__.__name__, e)}
+    # A broken TinyASR install (library/model will not load) must not block the
+    # other engines: fall through to the next available backend once.
+    if (name == "tinyasr" and not (res.get("text") or "")
+            and str(res.get("error") or "").startswith("tinyasr load failed")):
+        try:
+            name2, ok2, _r2, _d2 = _detect(skip=("tinyasr",))
+        except Exception:
+            name2, ok2 = "", False
+        if ok2 and name2:
+            try:
+                res2 = _run(name2)
+            except Exception as e:
+                res2 = {"text": "", "backend": name2, "error": "%s: %s" % (e.__class__.__name__, e)}
+            if isinstance(res2, dict) and (res2.get("text") or not res.get("error")):
+                res, name = res2, name2
     if not isinstance(res, dict):
         res = {"text": _clean_text(res), "backend": name}
     res.setdefault("backend", name)
@@ -473,6 +924,12 @@ def setup_instructions():
     return "\n".join([
         "Dictation module %s (local/offline backends) is installed." % VERSION,
         "Pick one backend, then reopen the app and check 'features' or --setup-dictation:",
+        "  tinyasr        : git clone --depth 1 --filter=blob:none --sparse https://github.com/dkaraush/tinyasr.git tinyasr",
+        "                   cd tinyasr && git sparse-checkout set include src && cargo build --release --features c-api",
+        "                   Linux: gcc -shared -Wl,--whole-archive target/release/libtinyasr.a -o target/release/libtinyasr.so -lpthread -ldl -lm",
+        "                   download a pack from https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models",
+        "                   e.g. models/en-ru-uk.tzf.gz (+ silero_vad.onnx.gz, tinypar.tpar.gz) into tinyasr/models/",
+        "                   TINYASR_LANGUAGE=en|bn|ru|... (default: en), TINYASR_BEAM=4, TINYASR_THREADS=4",
         "  faster-whisper : pip install faster-whisper   (WHISPER_MODEL=base by default)",
         "  openai-whisper : pip install openai-whisper   (needs ffmpeg on PATH)",
         "  whisper.cpp    : install whisper-cli + set WHISPER_MODEL_PATH=/path/ggml-base.bin",

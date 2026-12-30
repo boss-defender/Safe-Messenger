@@ -38,7 +38,7 @@ Optional companion modules (same folder or SAFE_MESSENGER_MODULES path):
     mic.py, camera.py, dictation.py (alias dictaion.py),
     audio_or_video_calls.py
 If any of them is missing, safe-mesenger.py keeps running with all other
-features available. See README.md for the full guide.
+features available. See README2.md for the full guide.
 """
 
 import argparse
@@ -2261,6 +2261,22 @@ def _remaining(deadline):
     return rem
 
 
+def _tune_socket(sock):
+    """Best-effort low-latency + large-buffer tuning (no-op where unsupported)."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+    for opt in (getattr(socket, "SO_SNDBUF", None), getattr(socket, "SO_RCVBUF", None)):
+        if opt is None:
+            continue
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, SOCK_BUF)
+        except Exception:
+            pass
+    return sock
+
+
 class SockConn(object):
     """Byte stream over a socket (plain or TLS)."""
 
@@ -2275,6 +2291,7 @@ class SockConn(object):
         self._send_lock = threading.Lock()
         if kind:
             self.kind = kind
+        _tune_socket(self.sock)
         try:
             self.sock.settimeout(timeout)
         except Exception:
@@ -2339,7 +2356,7 @@ class SockConn(object):
                 self.sock.settimeout(None)
             else:
                 self.sock.settimeout(max(0.001, eff))
-            data = self.sock.recv(max(1, min(n, 262144)))
+            data = self.sock.recv(max(1, min(n, RECV_SIZE)))
         except socket.timeout:
             raise ConnTimeout("receive timed out")
         except (OSError, ValueError, ssl.SSLError) as e:
@@ -2934,10 +2951,7 @@ def _client_tcp_connect(host, port, timeout=CONNECT_TIMEOUT):
         try:
             s = socket.socket(af, st, pr)
             s.settimeout(timeout)
-            try:
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except Exception:
-                pass
+            _tune_socket(s)
             s.connect(sa)
             return s
         except Exception as e:
@@ -3373,10 +3387,7 @@ class Listener(object):
         try:
             try:
                 sock.settimeout(10)
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except Exception:
-                    pass
+                _tune_socket(sock)
                 first = sock.recv(1, socket.MSG_PEEK)
             except Exception:
                 try:

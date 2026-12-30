@@ -9,3 +9,12 @@ progress/
 __pycache__/
 *.pyc
 *.pyo
+
+# TinyASR build output, downloaded model packs, and pre-upgrade backup
+tinyasr/target/
+tinyasr/models/
+tinyasr/.git/
+backup-2026-12-30/
+
+# Local third-party TinyASR build/tool clone (see dictation.py setup)
+tinyasr/
